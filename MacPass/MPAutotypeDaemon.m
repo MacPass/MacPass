@@ -45,6 +45,9 @@
 
 #import <Carbon/Carbon.h>
 
+/* seconds to wait for the target application to come to front before autotype is canceled */
+static const NSTimeInterval MPAutotypeActivationTimeout = 2.0;
+
 @interface MPAutotypeDaemon ()
 
 @property (nonatomic, assign) BOOL enabled;
@@ -328,12 +331,20 @@ static MPAutotypeDaemon *_sharedInstance;
                                      completionHandler:^(BOOL success) {
                                        if(!success)
                                          return;
-                                       [welf _runAutotypeWithEnvironment:environment forContext:context];
+                                       /*
+                                        The activation notification confirmed the target application.
+                                        Do not ask NSWorkspace again: frontmostApplication might not be updated yet,
+                                        which made us wait for another activation that never came.
+                                        */
+                                       [welf _executeCommandsForContext:context environment:environment];
                                      }];
   if(!appIsFrontmost) {
     return; // We will get called back when the application is in front
   }
+  [self _executeCommandsForContext:context environment:environment];
+}
 
+- (void)_executeCommandsForContext:(MPAutotypeContext *)context environment:(MPAutotypeEnvironment *)environment {
   useconds_t globalDelay = 0;
   for(MPAutotypeCommand *command in [MPAutotypeCommand commandsForContext:context]) {
     /*
@@ -425,36 +436,57 @@ static MPAutotypeDaemon *_sharedInstance;
     return YES;
   }
 
-  NSNotificationCenter *__weak nc = NSWorkspace.sharedWorkspace.notificationCenter;
-  id __block didActivateToken; // silence init value never read analyzer warning
+  if(nil == runningApplication) {
+    NSLog(@"Autotype target application with pid %d is not running anymore.", processIdentifier);
+    if(completionHandler) {
+      completionHandler(NO);
+    }
+    return NO;
+  }
+
+  NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
+  /* state is per request. A static counter was shared by all requests and ran out after the first ones */
+  __block id didActivateToken = nil;
+  __block NSUInteger retryCount = 1;
+  /* finishes the request exactly once: on activation of the target, after the retry, or on timeout */
+  void (^finish)(BOOL) = ^(BOOL success) {
+    if(nil == didActivateToken) {
+      return; // already finished
+    }
+    [nc removeObserver:didActivateToken];
+    didActivateToken = nil;
+    if(completionHandler) {
+      completionHandler(success);
+    }
+  };
   didActivateToken = [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                      object:nil
                                       queue:NSOperationQueue.mainQueue
                                  usingBlock:^(NSNotification *notification) {
-                                   static NSUInteger retryCount = 2;
-                                   NSRunningApplication *requestedApplication = [NSRunningApplication runningApplicationWithProcessIdentifier:processIdentifier];
                                    NSRunningApplication *activatedApplication = notification.userInfo[NSWorkspaceApplicationKey];
                                    if(activatedApplication.processIdentifier == processIdentifier) {
-                                     NSLog(@"Target application %@ is not front most!", activatedApplication);
-                                     [nc removeObserver:didActivateToken];
-                                     if(completionHandler) {
-                                       completionHandler(YES);
-                                     }
-                                   } else {
+                                     finish(YES);
+                                   }
+                                   else if(retryCount > 0) {
                                      retryCount--;
-                                     if(retryCount > 0) {
-                                       NSLog(@"Target application %@ still not front-most. Currently frontmost: %@",
-                                             requestedApplication, activatedApplication);
-                                       [requestedApplication activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                                     } else {
-                                       NSLog(@"Target application %@ is not front most!", activatedApplication);
-                                       [nc removeObserver:didActivateToken];
-                                       if(completionHandler) {
-                                         completionHandler(NO);
-                                       }
-                                     }
+                                     NSLog(@"Target application %@ still not front-most. Currently frontmost: %@", runningApplication, activatedApplication);
+                                     [runningApplication activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                                   }
+                                   else {
+                                     NSLog(@"Unable to bring target application %@ to front. Currently frontmost: %@", runningApplication, activatedApplication);
+                                     finish(NO);
                                    }
                                  }];
+  /*
+   Give up if the target does not come to front in time. Otherwise the pending request types
+   into the target whenever it is activated later, maybe much later and unexpected for the user.
+   */
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MPAutotypeActivationTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if(nil != didActivateToken) {
+      NSLog(@"Target application %@ did not come to front in time. Autotype canceled.", runningApplication);
+      finish(NO);
+    }
+  });
   [runningApplication activateWithOptions:NSApplicationActivateIgnoringOtherApps];
   return NO;
 }
