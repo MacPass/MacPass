@@ -445,7 +445,11 @@ static MPAutotypeDaemon *_sharedInstance;
   }
 
   NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
-  /* state is per request. A static counter was shared by all requests and ran out after the first ones */
+  /*
+   State is per request. The static counter used before was shared by all requests: the first activation of another
+   application retried, the second one failed, and with the third one the unsigned counter wrapped around, so from then
+   on requests retried practically without a limit.
+   */
   __block id didActivateToken = nil;
   __block NSUInteger retryCount = 1;
   /* finishes the request exactly once: on activation of the target, after the retry, or on timeout */
