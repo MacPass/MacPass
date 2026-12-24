@@ -61,6 +61,15 @@
   return YES;
 }
 
+- (void)requestMissingAutotypePermissions {
+  if(![self hasAccessibiltyPermissions:NULL]) {
+    [self requestAccessibilityPermission];
+  }
+  if(![self hasScreenRecordingPermissions:NULL]) {
+    [self requestScreenRecordingPermission];
+  }
+}
+
 - (BOOL)hasScreenRecordingPermissions:(NSError *__autoreleasing*)error {
   /* macos 10.14 and lower do not require screen recording permission to get window titles */
   
