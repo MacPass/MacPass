@@ -206,6 +206,7 @@ typedef NS_ENUM(NSUInteger, MPInpspectorEditorIndex) {
 
   [self.passwordTextField bind:NSStringFromSelector(@selector(showPassword)) toObject:self withKeyPath:NSStringFromSelector(@selector(showPassword)) options:nil];
   [self.togglePassword bind:NSValueBinding toObject:self withKeyPath:NSStringFromSelector(@selector(showPassword)) options:nil];
+  [self _alignPasswordHeader];
 
   self.tagsTokenField.delegate = _tagTokenFieldDelegate;
 
@@ -442,6 +443,23 @@ typedef NS_ENUM(NSUInteger, MPInpspectorEditorIndex) {
 
 #pragma mark -
 #pragma mark UI Setup
+- (void)_alignPasswordHeader {
+  /*
+   The password label shares its row with the show and generate buttons, so the row is taller than
+   the other field labels. Take the difference out of the spacing above and below the row, so label
+   and field keep the same rhythm as title, username and URL.
+   */
+  NSStackView *header = (NSStackView *)self.generatePasswordButton.superview;
+  if(![header isKindOfClass:NSStackView.class] || header.superview != self.fieldsStackView) {
+    return;
+  }
+  NSView *label = header.arrangedSubviews.firstObject;
+  CGFloat extraHeight = header.fittingSize.height - label.fittingSize.height;
+  CGFloat spacing = MAX(0, self.fieldsStackView.spacing - round(extraHeight / 2));
+  [self.fieldsStackView setCustomSpacing:spacing afterView:self.usernameTextField];
+  [self.fieldsStackView setCustomSpacing:spacing afterView:header];
+}
+
 - (void)_addScrollViewWithView:(NSView *)view atTab:(MPEntryTab)tab {
   /* ScrollView setup for the General Tab */
 
