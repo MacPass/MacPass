@@ -15,10 +15,24 @@
 
 #import "MPAutotypeContext.h"
 #import "MPAutotypeDaemon.h"
+#import "MPAutotypeDoctor.h"
 #import "MPAutotypeEnvironment.h"
+#import "MPDocument.h"
 
 @interface MPAutotypeDaemon (MPTestPrivate)
 - (BOOL)_orderApplicationToFront:(pid_t)processIdentifier completionHandler:(void (^)(BOOL success))completionHandler;
+- (void)_runAutotypeWithEnvironment:(MPAutotypeEnvironment *)environment;
+@end
+
+/* stands in for an open document */
+@interface MPTestAutotypeDocument : NSObject
+@property (assign) BOOL encrypted;
+@property (copy) NSArray *windowControllers;
+- (void)showWindows;
+@end
+
+@implementation MPTestAutotypeDocument
+- (void)showWindows {}
 @end
 
 @interface MPTestAutotypeActivation : XCTestCase
@@ -27,6 +41,10 @@
 @property (strong) NSRunningApplication *otherApplication;
 @property (assign) IMP originalActivate;
 @property (assign) NSUInteger activateCount;
+@property (strong) NSMutableArray<void (^)(void)> *restoreBlocks;
+@property (copy) NSArray *openDocuments;
+/* environments of the autotype runs that would have typed */
+@property (strong) NSMutableArray<MPAutotypeEnvironment *> *typedEnvironments;
 
 @end
 
@@ -37,6 +55,7 @@
   self.target = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
   XCTAssertNotNil(self.target);
   self.otherApplication = NSRunningApplication.currentApplication;
+  self.restoreBlocks = [[NSMutableArray alloc] init];
 
   __weak MPTestAutotypeActivation *welf = self;
   Method method = class_getInstanceMethod(NSRunningApplication.class, @selector(activateWithOptions:));
@@ -47,6 +66,10 @@
 }
 
 - (void)tearDown {
+  for(void (^restore)(void) in self.restoreBlocks.reverseObjectEnumerator) {
+    restore();
+  }
+  self.restoreBlocks = nil;
   Method method = class_getInstanceMethod(NSRunningApplication.class, @selector(activateWithOptions:));
   imp_removeBlock(method_setImplementation(method, self.originalActivate));
   [super tearDown];
@@ -64,6 +87,143 @@
     [elapsed fulfill];
   });
   [self waitForExpectations:@[elapsed] timeout:seconds + 5];
+}
+
+- (void)_replace:(SEL)selector ofClass:(Class)class withBlock:(id)block {
+  Method method = class_getInstanceMethod(class, selector);
+  XCTAssertTrue(method != NULL, @"%@ is missing", NSStringFromSelector(selector));
+  if(method == NULL) {
+    return;
+  }
+  IMP original = method_setImplementation(method, imp_implementationWithBlock(block));
+  [self.restoreBlocks addObject:^{
+    imp_removeBlock(method_setImplementation(method, original));
+  }];
+}
+
+/* everything around a request is replaced: no permissions needed, nothing is typed, shown or activated */
+- (void)_prepareAutotypeRequests {
+  self.typedEnvironments = [[NSMutableArray alloc] init];
+  __weak MPTestAutotypeActivation *welf = self;
+  [self _replace:@selector(hasNecessaryAutotypePermissions) ofClass:MPAutotypeDoctor.class withBlock:^BOOL(id receiver) {
+    return YES;
+  }];
+  [self _replace:@selector(deliverNotification:) ofClass:NSUserNotificationCenter.class withBlock:^(id receiver, NSUserNotification *notification) {}];
+  [self _replace:@selector(activateIgnoringOtherApps:) ofClass:NSApplication.class withBlock:^(id receiver, BOOL flag) {}];
+  [self _replace:@selector(mainWindow) ofClass:NSApplication.class withBlock:^NSWindow *(id receiver) {
+    return nil;
+  }];
+  [self _replace:@selector(orderedDocuments) ofClass:NSApplication.class withBlock:^NSArray *(id receiver) {
+    return welf.openDocuments;
+  }];
+  [self _replace:NSSelectorFromString(@"_autotypeContextForDocuments:withEnvironment:") ofClass:MPAutotypeDaemon.class withBlock:^MPAutotypeContext *(id receiver, NSArray *documents, MPAutotypeEnvironment *environment) {
+    return [[MPAutotypeContext alloc] init];
+  }];
+  [self _replace:NSSelectorFromString(@"_executeCommandsForContext:environment:") ofClass:MPAutotypeDaemon.class withBlock:^(id receiver, MPAutotypeContext *context, MPAutotypeEnvironment *environment) {
+    [welf.typedEnvironments addObject:environment];
+  }];
+}
+
+- (MPAutotypeEnvironment *)_requestAutotypeForPid:(pid_t)pid {
+  MPAutotypeEnvironment *environment = [MPAutotypeEnvironment environmentWithTargetApplication:nil entry:nil overrideSequence:nil];
+  [environment setValue:@(pid) forKey:@"pid"];
+  [MPAutotypeDaemon.defaultDaemon _runAutotypeWithEnvironment:environment];
+  return environment;
+}
+
+- (void)_unlock:(MPTestAutotypeDocument *)document {
+  document.encrypted = NO;
+  self.openDocuments = @[document];
+  [NSNotificationCenter.defaultCenter postNotificationName:MPDocumentDidUnlockDatabaseNotification object:document];
+}
+
+/* documents: the open documents while the shortcut is pressed */
+- (void)_checkRepeatedShortcutWithDocuments:(NSArray *)documents unlocking:(MPTestAutotypeDocument *)document {
+  self.openDocuments = documents;
+  [self _requestAutotypeForPid:self.target.processIdentifier];
+  [self _requestAutotypeForPid:self.target.processIdentifier];
+  MPAutotypeEnvironment *latest = [self _requestAutotypeForPid:self.target.processIdentifier];
+  /* a shortcut pressed while MacPass is in front is ignored and must not drop the request */
+  [self _requestAutotypeForPid:NSRunningApplication.currentApplication.processIdentifier];
+  XCTAssertEqual(self.activateCount, 0, @"Nothing should happen before the database is unlocked");
+
+  [self _unlock:document];
+  XCTAssertEqual(self.activateCount, 1, @"One activation for all requests");
+  [self _postActivationOf:self.target];
+  XCTAssertEqualObjects(self.typedEnvironments, @[latest]);
+
+  /* neither another activation nor another unlock may type again */
+  [self _postActivationOf:self.target];
+  [self _unlock:document];
+  [self _postActivationOf:self.target];
+  XCTAssertEqualObjects(self.typedEnvironments, @[latest]);
+
+  /* the next request works as usual */
+  document.encrypted = YES;
+  self.openDocuments = documents;
+  MPAutotypeEnvironment *next = [self _requestAutotypeForPid:self.target.processIdentifier];
+  [self _unlock:document];
+  [self _postActivationOf:self.target];
+  XCTAssertEqualObjects(self.typedEnvironments, (@[latest, next]));
+}
+
+- (void)testRepeatedShortcutOnALockedDatabaseTypesOnce {
+  [self _prepareAutotypeRequests];
+  MPTestAutotypeDocument *document = [[MPTestAutotypeDocument alloc] init];
+  document.encrypted = YES;
+  [self _checkRepeatedShortcutWithDocuments:@[document] unlocking:document];
+}
+
+- (void)testRepeatedShortcutWithoutADatabaseTypesOnce {
+  [self _prepareAutotypeRequests];
+  [self _checkRepeatedShortcutWithDocuments:@[] unlocking:[[MPTestAutotypeDocument alloc] init]];
+}
+
+- (void)testNewRequestCancelsThePendingOne {
+  NSMutableArray<NSString *> *results = [[NSMutableArray alloc] init];
+  for(NSString *name in @[@"first", @"second"]) {
+    [MPAutotypeDaemon.defaultDaemon _orderApplicationToFront:self.target.processIdentifier completionHandler:^(BOOL success) {
+      [results addObject:[NSString stringWithFormat:@"%@ %@", name, success ? @"YES" : @"NO"]];
+    }];
+  }
+  XCTAssertEqualObjects(results, @[@"first NO"]);
+  [self _postActivationOf:self.target];
+  XCTAssertEqualObjects(results, (@[@"first NO", @"second YES"]));
+}
+
+- (void)testRequestForTheFrontmostApplicationCancelsThePendingOne {
+  NSRunningApplication *frontmost = self.otherApplication;
+  [self _replace:@selector(frontmostApplication) ofClass:NSWorkspace.class withBlock:^NSRunningApplication *(id receiver) {
+    return frontmost;
+  }];
+  NSMutableArray<NSNumber *> *results = [[NSMutableArray alloc] init];
+  [MPAutotypeDaemon.defaultDaemon _orderApplicationToFront:self.target.processIdentifier completionHandler:^(BOOL success) {
+    [results addObject:@(success)];
+  }];
+  XCTAssertTrue([MPAutotypeDaemon.defaultDaemon _orderApplicationToFront:frontmost.processIdentifier completionHandler:nil]);
+  XCTAssertEqualObjects(results, @[@NO]);
+  [self _postActivationOf:self.target];
+  XCTAssertEqualObjects(results, @[@NO], @"The canceled request must not type later");
+}
+
+- (void)testNewRequestWorksAfterFinishedFailedAndTimedOutOnes {
+  NSMutableArray<NSNumber *> *results = [[NSMutableArray alloc] init];
+  void (^request)(void) = ^{
+    [MPAutotypeDaemon.defaultDaemon _orderApplicationToFront:self.target.processIdentifier completionHandler:^(BOOL success) {
+      [results addObject:@(success)];
+    }];
+  };
+  request();
+  [self _postActivationOf:self.target];
+  request();
+  [self _postActivationOf:self.otherApplication];
+  [self _postActivationOf:self.otherApplication];
+  request();
+  [self _runMainLoopFor:2.5];
+  XCTAssertEqualObjects(results, (@[@YES, @NO, @NO]));
+  request();
+  [self _postActivationOf:self.target];
+  XCTAssertEqualObjects(results, (@[@YES, @NO, @NO, @YES]));
 }
 
 - (void)testActivationOfTargetFinishesOnce {

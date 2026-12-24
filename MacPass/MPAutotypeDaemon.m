@@ -57,6 +57,8 @@ static const NSTimeInterval MPAutotypeActivationTimeout = 2.0;
 @property (strong) NSRunningApplication *previousApplication; // The application that was active before we got invoked
 @property (assign) NSTimeInterval userActionRequested;
 @property (strong) id applicationActivationObserver;
+@property (strong) id databaseUnlockObserver; // set while an autotype request waits for a database to be unlocked
+@property (copy) void (^cancelPendingActivation)(void); // set while a request waits for its target application to come to front
 @property (nonatomic, readonly) BOOL hasNecessaryAutotypePermissions;
 @end
 
@@ -100,6 +102,7 @@ static MPAutotypeDaemon *_sharedInstance;
   if(self.applicationActivationObserver) {
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self.applicationActivationObserver name:NSWorkspaceDidActivateApplicationNotification object:nil];
   }
+  [self _cancelWaitingForDatabaseUnlock];
   [self unbind:NSStringFromSelector(@selector(enabled))];
   [self unbind:NSStringFromSelector(@selector(hotKeyData))];
 }
@@ -179,6 +182,27 @@ static MPAutotypeDaemon *_sharedInstance;
   }
 }
 
+/* only the latest request waits. Otherwise pressing the shortcut again on a locked database types once per key press */
+- (void)_waitForDatabaseUnlockWithEnvironment:(MPAutotypeEnvironment *)environment {
+  [self _cancelWaitingForDatabaseUnlock];
+  MPAutotypeDaemon *__weak welf = self;
+  NSTimeInterval requestTime = NSDate.date.timeIntervalSinceReferenceDate;
+  self.databaseUnlockObserver = [NSNotificationCenter.defaultCenter addObserverForName:MPDocumentDidUnlockDatabaseNotification
+                                                                                object:nil
+                                                                                 queue:NSOperationQueue.mainQueue
+                                                                            usingBlock:^(NSNotification *notification) {
+                                                                              [welf _cancelWaitingForDatabaseUnlock];
+                                                                              [welf _runAutotypeAfterDatabaseUnlockWithEnvironment:environment requestedAt:requestTime];
+                                                                            }];
+}
+
+- (void)_cancelWaitingForDatabaseUnlock {
+  if(self.databaseUnlockObserver) {
+    [NSNotificationCenter.defaultCenter removeObserver:self.databaseUnlockObserver];
+    self.databaseUnlockObserver = nil;
+  }
+}
+
 - (void)_runAutotypeAfterDatabaseUnlockWithEnvironment:(MPAutotypeEnvironment *)environment requestedAt:(NSTimeInterval)requestTime {
   NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
   if(now - requestTime > 30) {
@@ -196,6 +220,9 @@ static MPAutotypeDaemon *_sharedInstance;
   if(env.isSelfTargeting) {
     return; // we do not want to target ourselves
   }
+
+  /* the new request replaces the one that still waits for an unlock */
+  [self _cancelWaitingForDatabaseUnlock];
 
   if(!self.hasNecessaryAutotypePermissions) {
     /* let macOS ask for the missing permissions, otherwise MacPass never appears in the privacy settings */
@@ -222,17 +249,7 @@ static MPAutotypeDaemon *_sharedInstance;
     notification.userInfo = @{MPUserNotificationTypeKey : MPUserNotificationTypeAutotypeOpenDocumentRequest};
     notification.showsButtons = YES;
     [NSUserNotificationCenter.defaultUserNotificationCenter deliverNotification:notification];
-    NSNotificationCenter *__weak nc = [NSNotificationCenter defaultCenter];
-    MPAutotypeDaemon *__weak welf = self;
-    NSTimeInterval requestTime = NSDate.date.timeIntervalSinceReferenceDate;
-    id __block unlockToken; // silence init value never read analyzer warning
-    unlockToken = [nc addObserverForName:MPDocumentDidUnlockDatabaseNotification
-                                  object:nil
-                                   queue:NSOperationQueue.mainQueue
-                              usingBlock:^(NSNotification *notification) {
-                                [welf _runAutotypeAfterDatabaseUnlockWithEnvironment:env requestedAt:requestTime];
-                                [nc removeObserver:unlockToken];
-                              }];
+    [self _waitForDatabaseUnlockWithEnvironment:env];
     return; // Unlock should trigger autotype
   }
 
@@ -253,17 +270,7 @@ static MPAutotypeDaemon *_sharedInstance;
     MPDocumentWindowController *wc = document.windowControllers.firstObject;
     [wc showPasswordInputWithMessage:NSLocalizedString(@"AUTOTYPE_MESSAGE_UNLOCK_DATABASE", @"Message displayed to the user to unlock the "
                                                                                             @"database to perform global autotype")];
-    NSNotificationCenter *__weak nc = [NSNotificationCenter defaultCenter];
-    MPAutotypeDaemon *__weak welf = self;
-    NSTimeInterval requestTime = NSDate.date.timeIntervalSinceReferenceDate;
-    id __block unlockToken; // silence init value never read analyzer warning
-    unlockToken = [nc addObserverForName:MPDocumentDidUnlockDatabaseNotification
-                                  object:nil
-                                   queue:NSOperationQueue.mainQueue
-                              usingBlock:^(NSNotification *notification) {
-                                [welf _runAutotypeAfterDatabaseUnlockWithEnvironment:env requestedAt:requestTime];
-                                [nc removeObserver:unlockToken];
-                              }];
+    [self _waitForDatabaseUnlockWithEnvironment:env];
     return; // wait for the unlock to happen
   }
 
@@ -430,6 +437,11 @@ static MPAutotypeDaemon *_sharedInstance;
 #pragma mark -
 #pragma mark Application information
 - (BOOL)_orderApplicationToFront:(pid_t)processIdentifier completionHandler:(void (^_Nullable)(BOOL success))completionHandler {
+  /* only one request at a time, otherwise a single activation of the target finishes all of them and each one types */
+  if(self.cancelPendingActivation) {
+    self.cancelPendingActivation();
+  }
+
   NSRunningApplication *runningApplication = [NSRunningApplication runningApplicationWithProcessIdentifier:processIdentifier];
   NSRunningApplication *frontApplication = NSWorkspace.sharedWorkspace.frontmostApplication;
   if(frontApplication.processIdentifier == processIdentifier) {
@@ -452,13 +464,16 @@ static MPAutotypeDaemon *_sharedInstance;
    */
   __block id didActivateToken = nil;
   __block NSUInteger retryCount = 1;
-  /* finishes the request exactly once: on activation of the target, after the retry, or on timeout */
+  /* finishes the request exactly once: on activation of the target, after the retry, on timeout, or by the next request */
+  MPAutotypeDaemon *__weak welf = self;
   void (^finish)(BOOL) = ^(BOOL success) {
     if(nil == didActivateToken) {
       return; // already finished
     }
     [nc removeObserver:didActivateToken];
     didActivateToken = nil;
+    /* a new request finishes the old one first, so this is always the block of this request */
+    welf.cancelPendingActivation = nil;
     if(completionHandler) {
       completionHandler(success);
     }
@@ -481,6 +496,9 @@ static MPAutotypeDaemon *_sharedInstance;
                                      finish(NO);
                                    }
                                  }];
+  self.cancelPendingActivation = ^{
+    finish(NO);
+  };
   /*
    Give up if the target does not come to front in time. Otherwise the pending request types
    into the target whenever it is activated later, maybe much later and unexpected for the user.
