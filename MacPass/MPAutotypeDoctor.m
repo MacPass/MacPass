@@ -136,6 +136,13 @@
   /* macOS 10.13 and lower allows us to send key events regardless of accessibilty trust */
   if(@available(macOS 10.14, *)) {
     isTrusted = AXIsProcessTrusted();
+    /*
+     Posting key events is a permission of its own since macOS 10.15. Without it CGEventPost drops
+     all events silently. On macOS 27 a process can be trusted for accessibility without it.
+     */
+    if(@available(macOS 10.15, *)) {
+      isTrusted = isTrusted && CGPreflightPostEventAccess();
+    }
     if(!isTrusted && error) {
       *error = [NSError errorInDomain:MPAutotypeErrorDomain withCode:MPErrorAutotypeIsMissingAccessibiltyPermissions description:NSLocalizedString(@"ERROR_NO_ACCESSIBILITY_PERMISSIONS", "Error description for missing accessibility permissions")];
     }
@@ -151,6 +158,12 @@
   if(@available(macOS 10.14, *)) {
     NSDictionary *options = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+  }
+  /* registers MacPass for posting key events, see -hasAccessibiltyPermissions: */
+  if(@available(macOS 10.15, *)) {
+    if(!CGPreflightPostEventAccess()) {
+      CGRequestPostEventAccess();
+    }
   }
 }
 
