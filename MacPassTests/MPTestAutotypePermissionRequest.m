@@ -40,6 +40,16 @@
 
 @end
 
+/* a doctor without a window server */
+@interface MPTestBlindDoctor : MPAutotypeDoctor
+@property (assign) NSUInteger screenshotCount;
+@end
+
+@implementation MPTestBlindDoctor
+- (CFArrayRef)copyOnScreenWindowList { return NULL; }
+- (CGImageRef)createPermissionScreenshot { self.screenshotCount += 1; return NULL; }
+@end
+
 @interface MPTestAutotypePermissionRequest : XCTestCase
 
 @property (strong) MPTestRecordingDoctor *doctor;
@@ -99,6 +109,22 @@
   self.doctor.screenRecordingGranted = YES;
   [self.doctor requestMissingAutotypePermissions];
   XCTAssertEqualObjects(self.doctor.calls, @[]);
+}
+
+- (void)testMissingWindowListCountsAsMissingPermission {
+  if(@available(macOS 10.15, *)) {
+    NSError *error;
+    XCTAssertFalse([[[MPTestBlindDoctor alloc] init] hasScreenRecordingPermissions:&error]);
+    XCTAssertNotNil(error);
+  }
+}
+
+- (void)testMissingScreenshotDoesNotCrash {
+  if(@available(macOS 10.15, *)) {
+    MPTestBlindDoctor *doctor = [[MPTestBlindDoctor alloc] init];
+    [doctor requestScreenRecordingPermission];
+    XCTAssertEqual(doctor.screenshotCount, 1);
+  }
 }
 
 #pragma mark Daemon
