@@ -8,7 +8,11 @@
 
 #import <Cocoa/Cocoa.h>
 
+#import "MPEnglishFallbackBundle.h"
+
 int main(int argc, char *argv[])
 {
+  /* show English instead of the raw key for untranslated strings */
+  [MPEnglishFallbackBundle installAsMainBundle];
   return NSApplicationMain(argc, (const char **)argv);
 }
