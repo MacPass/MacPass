@@ -120,10 +120,10 @@
 
 #pragma mark Report
 
-- (void)testAccessibilityButtonRequestsWhileMissingAndOpensSettingsAfterwards {
+- (void)testAccessibilityButtonAlwaysOpensSettingsAndRequestsWhileMissing {
   MPAutotypeDoctorReportViewController *report = [[MPAutotypeDoctorReportViewController alloc] init];
   [report openAccessibiltyPreferences:nil];
-  XCTAssertEqualObjects(self.doctor.calls, @[@"request accessibility"]);
+  XCTAssertEqualObjects(self.doctor.calls, (@[@"request accessibility", @"open accessibility settings"]));
 
   [self.doctor.calls removeAllObjects];
   self.doctor.accessibilityGranted = YES;
