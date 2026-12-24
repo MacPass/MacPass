@@ -186,6 +186,13 @@ static MPAutotypeDaemon *_sharedInstance;
   }
 
   if(!self.hasNecessaryAutotypePermissions) {
+    /* let macOS ask for the missing permissions, otherwise MacPass never appears in the privacy settings */
+    if(![MPAutotypeDoctor.defaultDoctor hasAccessibiltyPermissions:NULL]) {
+      [MPAutotypeDoctor.defaultDoctor requestAccessibilityPermission];
+    }
+    if(![MPAutotypeDoctor.defaultDoctor hasScreenRecordingPermissions:NULL]) {
+      [MPAutotypeDoctor.defaultDoctor requestScreenRecordingPermission];
+    }
     NSUserNotification *notification = [[NSUserNotification alloc] init];
     notification.title = NSLocalizedString(@"AUTOTYPE_NOTIFICATION_PERMISSIONS_MISSING_TITLE", "Title for autotype feedback on missing permissions");
     notification.informativeText = NSLocalizedString(@"AUTOTYPE_NOTIFICATION_MACPASS_IS_MISSING_PERMISSIONS", "Notification: Autotype failed, MacPass has not enough permissions to "

@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)runChecksAndPresentResults;
 - (void)openScreenRecordingPreferences;
 - (void)requestScreenRecordingPermission;
+/// Ask macOS for accessibility access. Shows the system dialog and registers MacPass in System Settings > Privacy & Security > Accessibility.
+/// Without this request MacPass never shows up in that list, AXIsProcessTrusted() only checks.
+- (void)requestAccessibilityPermission;
 - (void)openAccessibiltyPreferences;
 - (void)openAutomationPreferences;
 
