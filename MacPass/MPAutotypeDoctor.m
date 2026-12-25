@@ -61,6 +61,28 @@
   return YES;
 }
 
+- (void)requestMissingAutotypePermissions {
+  if(![self hasAccessibiltyPermissions:NULL]) {
+    [self requestAccessibilityPermission];
+  }
+  if(![self hasScreenRecordingPermissions:NULL]) {
+    [self requestScreenRecordingPermission];
+  }
+}
+
+/* NULL without a GUI session or if the window server is not available */
+- (CFArrayRef)copyOnScreenWindowList CF_RETURNS_RETAINED {
+  return CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+}
+
+/*
+ To minimize the intrusion just make a 1px image of the upper left corner
+ This way there is no real possibilty to access any private data
+ */
+- (CGImageRef)createPermissionScreenshot CF_RETURNS_RETAINED {
+  return CGWindowListCreateImage(CGRectMake(0, 0, 1, 1), kCGWindowListOptionOnScreenOnly, kCGNullWindowID, kCGWindowImageDefault);
+}
+
 - (BOOL)hasScreenRecordingPermissions:(NSError *__autoreleasing*)error {
   /* macos 10.14 and lower do not require screen recording permission to get window titles */
   
@@ -69,8 +91,9 @@
    https://stackoverflow.com/questions/56597221/detecting-screen-recording-settings-on-macos-catalina/58985069#58985069
    */
   if(@available(macOS 10.15, *)) {
-    CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
-    NSUInteger numberOfWindows = CFArrayGetCount(windowList);
+    CFArrayRef windowList = [self copyOnScreenWindowList];
+    /* Without a list there are no window titles to match, autotype cannot work. Handle it like a missing permission */
+    NSUInteger numberOfWindows = windowList ? CFArrayGetCount(windowList) : 0;
     BOOL canRecordScreen = NO;
     for(int idx = 0; idx < numberOfWindows; idx++) {
       NSDictionary *windowInfo = (NSDictionary *)CFArrayGetValueAtIndex(windowList, idx);
@@ -97,7 +120,9 @@
         break;
       }
     }
-    CFRelease(windowList);
+    if(windowList) {
+      CFRelease(windowList);
+    }
     if(!canRecordScreen && error) {
       *error = [NSError errorInDomain:MPAutotypeErrorDomain withCode:MPErrorAutotypeIsMissingScreenRecordingPermissions description:NSLocalizedString(@"ERROR_NO_PERMISSION_TO_RECORD_SCREEN", "Error description for missing screen recording permissions")];
     }
@@ -111,6 +136,13 @@
   /* macOS 10.13 and lower allows us to send key events regardless of accessibilty trust */
   if(@available(macOS 10.14, *)) {
     isTrusted = AXIsProcessTrusted();
+    /*
+     Posting key events is a permission of its own since macOS 10.15. Without it CGEventPost drops
+     all events silently. On macOS 27 a process can be trusted for accessibility without it.
+     */
+    if(@available(macOS 10.15, *)) {
+      isTrusted = isTrusted && CGPreflightPostEventAccess();
+    }
     if(!isTrusted && error) {
       *error = [NSError errorInDomain:MPAutotypeErrorDomain withCode:MPErrorAutotypeIsMissingAccessibiltyPermissions description:NSLocalizedString(@"ERROR_NO_ACCESSIBILITY_PERMISSIONS", "Error description for missing accessibility permissions")];
     }
@@ -122,6 +154,19 @@
   [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
 
+- (void)requestAccessibilityPermission {
+  if(@available(macOS 10.14, *)) {
+    NSDictionary *options = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+  }
+  /* registers MacPass for posting key events, see -hasAccessibiltyPermissions: */
+  if(@available(macOS 10.15, *)) {
+    if(!CGPreflightPostEventAccess()) {
+      CGRequestPostEventAccess();
+    }
+  }
+}
+
 - (void)openScreenRecordingPreferences {
   [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
 }
@@ -129,16 +174,11 @@
 - (void)requestScreenRecordingPermission {
   /* macos 10.14 and lower do not require screen recording permission to get window titles */
   if(@available(macos 10.15, *)) {
-    /*
-     To minimize the intrusion just make a 1px image of the upper left corner
-     This way there is no real possibilty to access any private data
-     */
-    CGImageRef screenshot = CGWindowListCreateImage(
-                                                    CGRectMake(0, 0, 1, 1),
-                                                    kCGWindowListOptionOnScreenOnly,
-                                                    kCGNullWindowID,
-                                                    kCGWindowImageDefault);
-    CFRelease(screenshot);
+    /* taking the screenshot triggers the request, the image itself is not used */
+    CGImageRef screenshot = [self createPermissionScreenshot];
+    if(screenshot) {
+      CFRelease(screenshot);
+    }
   }
 }
 

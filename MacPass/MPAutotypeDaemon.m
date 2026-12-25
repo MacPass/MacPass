@@ -45,6 +45,9 @@
 
 #import <Carbon/Carbon.h>
 
+/* seconds to wait for the target application to come to front before autotype is canceled */
+static const NSTimeInterval MPAutotypeActivationTimeout = 2.0;
+
 @interface MPAutotypeDaemon ()
 
 @property (nonatomic, assign) BOOL enabled;
@@ -54,6 +57,8 @@
 @property (strong) NSRunningApplication *previousApplication; // The application that was active before we got invoked
 @property (assign) NSTimeInterval userActionRequested;
 @property (strong) id applicationActivationObserver;
+@property (strong) id databaseUnlockObserver; // set while an autotype request waits for a database to be unlocked
+@property (copy) void (^cancelPendingActivation)(void); // set while a request waits for its target application to come to front
 @property (nonatomic, readonly) BOOL hasNecessaryAutotypePermissions;
 @end
 
@@ -97,6 +102,7 @@ static MPAutotypeDaemon *_sharedInstance;
   if(self.applicationActivationObserver) {
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self.applicationActivationObserver name:NSWorkspaceDidActivateApplicationNotification object:nil];
   }
+  [self _cancelWaitingForDatabaseUnlock];
   [self unbind:NSStringFromSelector(@selector(enabled))];
   [self unbind:NSStringFromSelector(@selector(hotKeyData))];
 }
@@ -108,6 +114,15 @@ static MPAutotypeDaemon *_sharedInstance;
   if(_enabled != enabled) {
     _enabled = enabled;
     self.enabled ? [self _registerHotKey] : [self _unregisterHotKey];
+    if(_enabled) {
+      /*
+       Ask for missing permissions as soon as global autotype is on (also at launch), not only when the
+       user presses the shortcut. Defer it, at launch the settings are bound before the app finished launching.
+       */
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [MPAutotypeDoctor.defaultDoctor requestMissingAutotypePermissions];
+      });
+    }
   }
 }
 
@@ -167,6 +182,27 @@ static MPAutotypeDaemon *_sharedInstance;
   }
 }
 
+/* only the latest request waits. Otherwise pressing the shortcut again on a locked database types once per key press */
+- (void)_waitForDatabaseUnlockWithEnvironment:(MPAutotypeEnvironment *)environment {
+  [self _cancelWaitingForDatabaseUnlock];
+  MPAutotypeDaemon *__weak welf = self;
+  NSTimeInterval requestTime = NSDate.date.timeIntervalSinceReferenceDate;
+  self.databaseUnlockObserver = [NSNotificationCenter.defaultCenter addObserverForName:MPDocumentDidUnlockDatabaseNotification
+                                                                                object:nil
+                                                                                 queue:NSOperationQueue.mainQueue
+                                                                            usingBlock:^(NSNotification *notification) {
+                                                                              [welf _cancelWaitingForDatabaseUnlock];
+                                                                              [welf _runAutotypeAfterDatabaseUnlockWithEnvironment:environment requestedAt:requestTime];
+                                                                            }];
+}
+
+- (void)_cancelWaitingForDatabaseUnlock {
+  if(self.databaseUnlockObserver) {
+    [NSNotificationCenter.defaultCenter removeObserver:self.databaseUnlockObserver];
+    self.databaseUnlockObserver = nil;
+  }
+}
+
 - (void)_runAutotypeAfterDatabaseUnlockWithEnvironment:(MPAutotypeEnvironment *)environment requestedAt:(NSTimeInterval)requestTime {
   NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
   if(now - requestTime > 30) {
@@ -185,7 +221,12 @@ static MPAutotypeDaemon *_sharedInstance;
     return; // we do not want to target ourselves
   }
 
+  /* the new request replaces the one that still waits for an unlock */
+  [self _cancelWaitingForDatabaseUnlock];
+
   if(!self.hasNecessaryAutotypePermissions) {
+    /* let macOS ask for the missing permissions, otherwise MacPass never appears in the privacy settings */
+    [MPAutotypeDoctor.defaultDoctor requestMissingAutotypePermissions];
     NSUserNotification *notification = [[NSUserNotification alloc] init];
     notification.title = NSLocalizedString(@"AUTOTYPE_NOTIFICATION_PERMISSIONS_MISSING_TITLE", "Title for autotype feedback on missing permissions");
     notification.informativeText = NSLocalizedString(@"AUTOTYPE_NOTIFICATION_MACPASS_IS_MISSING_PERMISSIONS", "Notification: Autotype failed, MacPass has not enough permissions to "
@@ -208,17 +249,7 @@ static MPAutotypeDaemon *_sharedInstance;
     notification.userInfo = @{MPUserNotificationTypeKey : MPUserNotificationTypeAutotypeOpenDocumentRequest};
     notification.showsButtons = YES;
     [NSUserNotificationCenter.defaultUserNotificationCenter deliverNotification:notification];
-    NSNotificationCenter *__weak nc = [NSNotificationCenter defaultCenter];
-    MPAutotypeDaemon *__weak welf = self;
-    NSTimeInterval requestTime = NSDate.date.timeIntervalSinceReferenceDate;
-    id __block unlockToken; // silence init value never read analyzer warning
-    unlockToken = [nc addObserverForName:MPDocumentDidUnlockDatabaseNotification
-                                  object:nil
-                                   queue:NSOperationQueue.mainQueue
-                              usingBlock:^(NSNotification *notification) {
-                                [welf _runAutotypeAfterDatabaseUnlockWithEnvironment:env requestedAt:requestTime];
-                                [nc removeObserver:unlockToken];
-                              }];
+    [self _waitForDatabaseUnlockWithEnvironment:env];
     return; // Unlock should trigger autotype
   }
 
@@ -239,17 +270,7 @@ static MPAutotypeDaemon *_sharedInstance;
     MPDocumentWindowController *wc = document.windowControllers.firstObject;
     [wc showPasswordInputWithMessage:NSLocalizedString(@"AUTOTYPE_MESSAGE_UNLOCK_DATABASE", @"Message displayed to the user to unlock the "
                                                                                             @"database to perform global autotype")];
-    NSNotificationCenter *__weak nc = [NSNotificationCenter defaultCenter];
-    MPAutotypeDaemon *__weak welf = self;
-    NSTimeInterval requestTime = NSDate.date.timeIntervalSinceReferenceDate;
-    id __block unlockToken; // silence init value never read analyzer warning
-    unlockToken = [nc addObserverForName:MPDocumentDidUnlockDatabaseNotification
-                                  object:nil
-                                   queue:NSOperationQueue.mainQueue
-                              usingBlock:^(NSNotification *notification) {
-                                [welf _runAutotypeAfterDatabaseUnlockWithEnvironment:env requestedAt:requestTime];
-                                [nc removeObserver:unlockToken];
-                              }];
+    [self _waitForDatabaseUnlockWithEnvironment:env];
     return; // wait for the unlock to happen
   }
 
@@ -317,12 +338,20 @@ static MPAutotypeDaemon *_sharedInstance;
                                      completionHandler:^(BOOL success) {
                                        if(!success)
                                          return;
-                                       [welf _runAutotypeWithEnvironment:environment forContext:context];
+                                       /*
+                                        The activation notification confirmed the target application.
+                                        Do not ask NSWorkspace again: frontmostApplication might not be updated yet,
+                                        which made us wait for another activation that never came.
+                                        */
+                                       [welf _executeCommandsForContext:context environment:environment];
                                      }];
   if(!appIsFrontmost) {
     return; // We will get called back when the application is in front
   }
+  [self _executeCommandsForContext:context environment:environment];
+}
 
+- (void)_executeCommandsForContext:(MPAutotypeContext *)context environment:(MPAutotypeEnvironment *)environment {
   useconds_t globalDelay = 0;
   for(MPAutotypeCommand *command in [MPAutotypeCommand commandsForContext:context]) {
     /*
@@ -408,42 +437,78 @@ static MPAutotypeDaemon *_sharedInstance;
 #pragma mark -
 #pragma mark Application information
 - (BOOL)_orderApplicationToFront:(pid_t)processIdentifier completionHandler:(void (^_Nullable)(BOOL success))completionHandler {
+  /* only one request at a time, otherwise a single activation of the target finishes all of them and each one types */
+  if(self.cancelPendingActivation) {
+    self.cancelPendingActivation();
+  }
+
   NSRunningApplication *runningApplication = [NSRunningApplication runningApplicationWithProcessIdentifier:processIdentifier];
   NSRunningApplication *frontApplication = NSWorkspace.sharedWorkspace.frontmostApplication;
   if(frontApplication.processIdentifier == processIdentifier) {
     return YES;
   }
 
-  NSNotificationCenter *__weak nc = NSWorkspace.sharedWorkspace.notificationCenter;
-  id __block didActivateToken; // silence init value never read analyzer warning
+  if(nil == runningApplication) {
+    NSLog(@"Autotype target application with pid %d is not running anymore.", processIdentifier);
+    if(completionHandler) {
+      completionHandler(NO);
+    }
+    return NO;
+  }
+
+  NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
+  /*
+   State is per request. The static counter used before was shared by all requests: the first activation of another
+   application retried, the second one failed, and with the third one the unsigned counter wrapped around, so from then
+   on requests retried practically without a limit.
+   */
+  __block id didActivateToken = nil;
+  __block NSUInteger retryCount = 1;
+  /* finishes the request exactly once: on activation of the target, after the retry, on timeout, or by the next request */
+  MPAutotypeDaemon *__weak welf = self;
+  void (^finish)(BOOL) = ^(BOOL success) {
+    if(nil == didActivateToken) {
+      return; // already finished
+    }
+    [nc removeObserver:didActivateToken];
+    didActivateToken = nil;
+    /* a new request finishes the old one first, so this is always the block of this request */
+    welf.cancelPendingActivation = nil;
+    if(completionHandler) {
+      completionHandler(success);
+    }
+  };
   didActivateToken = [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                      object:nil
                                       queue:NSOperationQueue.mainQueue
                                  usingBlock:^(NSNotification *notification) {
-                                   static NSUInteger retryCount = 2;
-                                   NSRunningApplication *requestedApplication = [NSRunningApplication runningApplicationWithProcessIdentifier:processIdentifier];
                                    NSRunningApplication *activatedApplication = notification.userInfo[NSWorkspaceApplicationKey];
                                    if(activatedApplication.processIdentifier == processIdentifier) {
-                                     NSLog(@"Target application %@ is not front most!", activatedApplication);
-                                     [nc removeObserver:didActivateToken];
-                                     if(completionHandler) {
-                                       completionHandler(YES);
-                                     }
-                                   } else {
+                                     finish(YES);
+                                   }
+                                   else if(retryCount > 0) {
                                      retryCount--;
-                                     if(retryCount > 0) {
-                                       NSLog(@"Target application %@ still not front-most. Currently frontmost: %@",
-                                             requestedApplication, activatedApplication);
-                                       [requestedApplication activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                                     } else {
-                                       NSLog(@"Target application %@ is not front most!", activatedApplication);
-                                       [nc removeObserver:didActivateToken];
-                                       if(completionHandler) {
-                                         completionHandler(NO);
-                                       }
-                                     }
+                                     NSLog(@"Target application %@ still not front-most. Currently frontmost: %@", runningApplication, activatedApplication);
+                                     [runningApplication activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                                   }
+                                   else {
+                                     NSLog(@"Unable to bring target application %@ to front. Currently frontmost: %@", runningApplication, activatedApplication);
+                                     finish(NO);
                                    }
                                  }];
+  self.cancelPendingActivation = ^{
+    finish(NO);
+  };
+  /*
+   Give up if the target does not come to front in time. Otherwise the pending request types
+   into the target whenever it is activated later, maybe much later and unexpected for the user.
+   */
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MPAutotypeActivationTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if(nil != didActivateToken) {
+      NSLog(@"Target application %@ did not come to front in time. Autotype canceled.", runningApplication);
+      finish(NO);
+    }
+  });
   [runningApplication activateWithOptions:NSApplicationActivateIgnoringOtherApps];
   return NO;
 }
