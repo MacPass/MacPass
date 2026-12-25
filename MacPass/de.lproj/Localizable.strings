@@ -771,6 +771,17 @@
 /* Field TOTP was copied to the pasteboard */
 "TOTP" = "TOTP";
 
+/* Label for the security settings tab */
+"SECURITY_PREFERENCES" = "Sicherheit";
+
+/* Touch ID key storage modes */
+"TOUCHID_DISABLED" = "Touch ID nicht verwenden";
+"TOUCHID_TRANSIENT_KEY_STORAGE" = "Touch ID bis zum Beenden von MacPass";
+"TOUCHID_PERSISTENT_KEY_STORAGE" = "Touch ID dauerhaft verwenden";
+
+/* Tooltip displayed when Touch ID is disabled */
+"TOOLTIP_TOUCHID_DISABLED" = "Entsperren mit Touch ID ist ausgeschaltet.";
+
 /* Time in seconds remaining for a valid TOTP string, format should be %ld */
 "TOTP_REMAINING_TIME_%ld_SECONDS" = "%ld s";
 
