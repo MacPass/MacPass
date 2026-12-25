@@ -108,6 +108,15 @@ static MPAutotypeDaemon *_sharedInstance;
   if(_enabled != enabled) {
     _enabled = enabled;
     self.enabled ? [self _registerHotKey] : [self _unregisterHotKey];
+    if(_enabled) {
+      /*
+       Ask for missing permissions as soon as global autotype is on (also at launch), not only when the
+       user presses the shortcut. Defer it, at launch the settings are bound before the app finished launching.
+       */
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [MPAutotypeDoctor.defaultDoctor requestMissingAutotypePermissions];
+      });
+    }
   }
 }
 
@@ -186,6 +195,8 @@ static MPAutotypeDaemon *_sharedInstance;
   }
 
   if(!self.hasNecessaryAutotypePermissions) {
+    /* let macOS ask for the missing permissions, otherwise MacPass never appears in the privacy settings */
+    [MPAutotypeDoctor.defaultDoctor requestMissingAutotypePermissions];
     NSUserNotification *notification = [[NSUserNotification alloc] init];
     notification.title = NSLocalizedString(@"AUTOTYPE_NOTIFICATION_PERMISSIONS_MISSING_TITLE", "Title for autotype feedback on missing permissions");
     notification.informativeText = NSLocalizedString(@"AUTOTYPE_NOTIFICATION_MACPASS_IS_MISSING_PERMISSIONS", "Notification: Autotype failed, MacPass has not enough permissions to "

@@ -22,6 +22,14 @@
 }
 
 - (void)openAccessibiltyPreferences:(id)sender {
+  /*
+   MacPass is only listed in the Accessibility settings after it asked for the permission or was added by hand.
+   As long as the permission is missing, ask macOS first. It might not show a dialog (e.g. after it was denied before),
+   so always open the settings as well.
+   */
+  if(![MPAutotypeDoctor.defaultDoctor hasAccessibiltyPermissions:NULL]) {
+    [MPAutotypeDoctor.defaultDoctor requestAccessibilityPermission];
+  }
   [MPAutotypeDoctor.defaultDoctor openAccessibiltyPreferences];
 }
 
