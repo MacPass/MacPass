@@ -54,20 +54,19 @@
   if(self.viewController.displayMode != MPDisplayModeEntries) {
     return NSDragOperationNone;
   }
-  BOOL isLocalDrag = info.draggingSource == tableView;
-  if(isLocalDrag) {
-    /* local drag is not usefull if the table is displaying sorted */
-    NSArray<NSSortDescriptor *> * sortDescriptors = tableView.sortDescriptors;
-    if(sortDescriptors.count != 0 && sortDescriptors.firstObject.key != NSStringFromSelector(@selector(index))) {
-      return NSDragOperationNone;
-    }
+  // The entry table can only resolve entries dragged from this table.
+  if(info.draggingSource != tableView) {
+    return NSDragOperationNone;
   }
-  BOOL makeCopy = !isLocalDrag || (info.draggingSourceOperationMask == NSDragOperationCopy);
-  
+  NSArray<NSSortDescriptor *> *sortDescriptors = tableView.sortDescriptors;
+  if(sortDescriptors.count != 0 && sortDescriptors.firstObject.key != NSStringFromSelector(@selector(index))) {
+    return NSDragOperationNone;
+  }
+
   if(dropOperation == NSTableViewDropOn) {
     [tableView setDropRow:row+1 dropOperation:NSTableViewDropAbove];
   }
-  return makeCopy ? NSDragOperationCopy : NSDragOperationMove;
+  return info.draggingSourceOperationMask == NSDragOperationCopy ? NSDragOperationCopy : NSDragOperationMove;
 }
 
 - (BOOL)tableView:(NSTableView *)tableView acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row dropOperation:(NSTableViewDropOperation)dropOperation {
